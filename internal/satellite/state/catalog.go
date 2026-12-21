@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/crane"
+	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 
 	"github.com/container-registry/harbor-satellite/internal/shared/logger"
@@ -73,7 +74,12 @@ func collectImageInfo(ref string, ctxOpt crane.Option, insecure bool) (CachedIma
 		return CachedImage{}, fmt.Errorf("get manifest for %s: %w", ref, err)
 	}
 
-	size, err := computeManifestSize(raw)
+	var size int64
+	if isIndex(raw) {
+		size, err = computeIndexSize(ref, raw, opts)
+	} else {
+		size, err = computeManifestSize(raw)
+	}
 	if err != nil {
 		return CachedImage{}, fmt.Errorf("compute size for %s: %w", ref, err)
 	}
@@ -111,6 +117,65 @@ func computeManifestSize(raw []byte) (int64, error) {
 		total += layer.Size
 	}
 
+	return total, nil
+}
+
+func isIndex(raw []byte) bool {
+	var probe struct {
+		MediaType string `json:"mediaType"`
+	}
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return false
+	}
+	switch probe.MediaType {
+	case "application/vnd.oci.image.index.v1+json",
+		"application/vnd.docker.distribution.manifest.list.v2+json":
+		return true
+	}
+	return false
+}
+
+// computeIndexSize adds up the config and layers of every platform manifest
+// in a multi-arch index. A blob that several platforms share is stored once,
+// so it is counted once.
+func computeIndexSize(ref string, raw []byte, opts []crane.Option) (int64, error) {
+	var index v1.IndexManifest
+	if err := json.Unmarshal(raw, &index); err != nil {
+		return 0, fmt.Errorf("unmarshal index: %w", err)
+	}
+
+	parsed, err := name.ParseReference(ref)
+	if err != nil {
+		return 0, fmt.Errorf("parse reference: %w", err)
+	}
+	repo := parsed.Context().Name()
+
+	seen := make(map[v1.Hash]bool)
+	var total int64
+	add := func(desc v1.Descriptor) {
+		if seen[desc.Digest] {
+			return
+		}
+		seen[desc.Digest] = true
+		total += desc.Size
+	}
+	for _, child := range index.Manifests {
+		childRaw, err := crane.Manifest(repo+"@"+child.Digest.String(), opts...)
+		if err != nil {
+			return 0, fmt.Errorf("get platform manifest %s: %w", child.Digest, err)
+		}
+		if isIndex(childRaw) {
+			return 0, fmt.Errorf("nested index %s not supported for size computation", child.Digest)
+		}
+		var m v1.Manifest
+		if err := json.Unmarshal(childRaw, &m); err != nil {
+			return 0, fmt.Errorf("unmarshal platform manifest %s: %w", child.Digest, err)
+		}
+		add(m.Config)
+		for _, layer := range m.Layers {
+			add(layer)
+		}
+	}
 	return total, nil
 }
 
